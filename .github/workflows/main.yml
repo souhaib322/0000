@@ -1,0 +1,220 @@
+name: Secure RDP with Tailscale and Cloud Backup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: secure-rdp-session
+  cancel-in-progress: true
+
+jobs:
+  secure-rdp:
+    # GitHub-hosted Windows runners are temporary and have a 6-hour job limit.
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    env:
+      RDP_USER: AdminRDP
+      DATA_ROOT: C:\MyData
+      RCLONE_REMOTE: remote:RDP_Backup
+
+    steps:
+      - name: Validate required secrets
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('TAILSCALE_AUTH_KEY','RCLONE_CONF','RDP_PASSWORD')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Missing GitHub Actions secret: $name"
+            }
+          }
+          if ($env:RDP_PASSWORD.Length -lt 14) {
+            throw 'RDP_PASSWORD must be at least 14 characters long.'
+          }
+          Write-Host 'Required secrets are present.'
+
+      - name: Configure Windows RDP and audio
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Enable Remote Desktop and require Network Level Authentication.
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1
+
+          # Permit RDP audio playback and microphone capture redirection.
+          Set-Service -Name Audiosrv -StartupType Automatic
+          Start-Service -Name Audiosrv
+          $rdpKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          Set-ItemProperty -Path $rdpKey -Name fDisableAudioCapture -Value 0
+          Set-ItemProperty -Path $rdpKey -Name fDisableAudioPlayback -Value 0
+
+          # Create a dedicated, non-administrator RDP account.
+          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          $existing = Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue
+          if ($existing) {
+            Set-LocalUser -Name $env:RDP_USER -Password $securePassword -PasswordNeverExpires $true
+            Enable-LocalUser -Name $env:RDP_USER
+          } else {
+            New-LocalUser -Name $env:RDP_USER -Password $securePassword -PasswordNeverExpires -AccountNeverExpires -Description 'Dedicated RDP user'
+          }
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $env:RDP_USER -ErrorAction SilentlyContinue
+
+          # Disable broad built-in RDP firewall rules; add a Tailscale-only rule.
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule -ErrorAction SilentlyContinue
+          Get-NetFirewallRule -DisplayName 'RDP-Tailscale-Only' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'RDP-Tailscale-Only' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Action Allow -Profile Any | Out-Null
+
+          # Create persistent data folders and grant the RDP account access.
+          New-Item -ItemType Directory -Force -Path "$env:DATA_ROOT\Files", "$env:DATA_ROOT\BrowserData\Chrome", "$env:DATA_ROOT\BrowserData\Edge", "$env:DATA_ROOT\Logs" | Out-Null
+          & icacls.exe $env:DATA_ROOT /grant "$env:COMPUTERNAME\$env:RDP_USER`:(OI)(CI)M" /T /C | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not grant access to the data directory.' }
+
+      - name: Install and connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TEMP 'tailscale-setup.msi'
+          $url = 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $proc = Start-Process msiexec.exe -ArgumentList @('/i', "`"$installer`"", '/quiet', '/norestart') -Wait -PassThru
+          Remove-Item $installer -Force -ErrorAction SilentlyContinue
+          if ($proc.ExitCode -notin @(0,3010)) { throw "Tailscale installer failed with exit code $($proc.ExitCode)." }
+
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (-not (Test-Path $tsExe)) { throw 'Tailscale executable was not found after installation.' }
+          $svc = Get-Service -Name Tailscale -ErrorAction Stop
+          if ($svc.Status -ne 'Running') { Start-Service -Name Tailscale }
+          Set-Service -Name Tailscale -StartupType Automatic
+
+          # Ephemeral behavior is configured on the auth key in the Tailscale admin console.
+          & $tsExe up "--auth-key=$env:TAILSCALE_AUTH_KEY" "--hostname=gh-rdp-$env:GITHUB_RUN_ID" --unattended
+          if ($LASTEXITCODE -ne 0) { throw 'Tailscale failed to authenticate. Check the TAILSCALE_AUTH_KEY secret and key settings.' }
+
+          $tsIP = $null
+          for ($i = 0; $i -lt 20; $i++) {
+            $candidate = & $tsExe ip -4
+            if ($LASTEXITCODE -eq 0 -and $candidate) {
+              $tsIP = ($candidate | Select-Object -First 1).Trim()
+              if ($tsIP) { break }
+            }
+            Start-Sleep -Seconds 3
+          }
+          if (-not $tsIP) {
+            & $tsExe status
+            throw 'Tailscale connected but no IPv4 address was returned.'
+          }
+
+          "RDP address: $tsIP`:3389`nUsername: $env:RDP_USER`nPassword: use your RDP_PASSWORD GitHub secret" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host "Tailscale connected. RDP address: $tsIP`:3389"
+
+      - name: Install rclone and restore cloud backup
+        shell: pwsh
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install rclone -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'rclone installation failed.' }
+
+          $configDir = Join-Path $env:APPDATA 'rclone'
+          New-Item -ItemType Directory -Force -Path $configDir | Out-Null
+          $configPath = Join-Path $configDir 'rclone.conf'
+          Set-Content -Path $configPath -Value $env:RCLONE_CONF -Encoding ascii
+          icacls.exe $configPath /inheritance:r /grant:r "${env:USERNAME}:(R)" | Out-Null
+
+          $remotes = rclone listremotes
+          if ($LASTEXITCODE -ne 0 -or $remotes -notcontains 'remote:') {
+            throw "rclone remote named 'remote' was not found. Check the RCLONE_CONF secret."
+          }
+
+          # Create the backup folder if this is the first run, then restore without deleting local files.
+          rclone mkdir $env:RCLONE_REMOTE
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create or access the cloud backup folder.' }
+          rclone copy $env:RCLONE_REMOTE $env:DATA_ROOT --create-empty-src-dirs --transfers 4 --checkers 8
+          if ($LASTEXITCODE -ne 0) { throw 'Initial cloud restore failed.' }
+
+      - name: Configure browser profile persistence
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scriptDir = 'C:\MyData\Scripts'
+          New-Item -ItemType Directory -Force -Path $scriptDir | Out-Null
+          $profileScript = Join-Path $scriptDir 'Setup-BrowserProfiles.ps1'
+
+          @'
+          $ErrorActionPreference = 'Stop'
+          $targets = @(
+            @{ Local = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data'); Backup = 'C:\MyData\BrowserData\Chrome\User Data' },
+            @{ Local = (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data'); Backup = 'C:\MyData\BrowserData\Edge\User Data' }
+          )
+          foreach ($item in $targets) {
+            $local = $item.Local
+            $backup = $item.Backup
+            New-Item -ItemType Directory -Force -Path (Split-Path $local), $backup | Out-Null
+            if (Test-Path $local) {
+              $current = Get-Item $local -Force
+              if (($current.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                # Preserve any profile files created before this logon task ran.
+                robocopy $local $backup /E /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+                if ($LASTEXITCODE -ge 8) { throw "Could not migrate browser profile: $local" }
+                Remove-Item $local -Recurse -Force
+              } else {
+                continue
+              }
+            }
+            New-Item -ItemType Junction -Path $local -Target $backup | Out-Null
+          }
+          '@ | Set-Content -Path $profileScript -Encoding utf8
+
+          $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$profileScript`""
+          $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:COMPUTERNAME\$env:RDP_USER"
+          $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:RDP_USER" -LogonType Interactive -RunLevel Limited
+          $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+          Register-ScheduledTask -TaskName 'Setup-RDP-Browser-Profiles' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+
+      - name: Keep session alive and back up data every 5 minutes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $endTime = (Get-Date).AddMinutes(330)
+          $log = 'C:\MyData\Logs\sync.log'
+          Write-Host 'RDP session is ready. Keep this workflow run active.'
+
+          while ((Get-Date) -lt $endTime) {
+            rclone copy $env:DATA_ROOT $env:RCLONE_REMOTE `
+              --create-empty-src-dirs `
+              --transfers 4 `
+              --checkers 8 `
+              --exclude 'Logs/**' `
+              --log-file $log `
+              --log-level INFO
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning 'Cloud backup failed during this cycle; it will retry in five minutes.'
+            } else {
+              Write-Host "Cloud backup completed at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')."
+            }
+            Start-Sleep -Seconds 300
+          }
+
+      - name: Final cloud backup
+        if: always()
+        shell: pwsh
+        run: |
+          if (Get-Command rclone -ErrorAction SilentlyContinue) {
+            rclone copy $env:DATA_ROOT $env:RCLONE_REMOTE --create-empty-src-dirs --transfers 4 --checkers 8 --exclude 'Logs/**'
+            if ($LASTEXITCODE -ne 0) { Write-Warning 'Final cloud backup did not complete successfully.' }
+          }
